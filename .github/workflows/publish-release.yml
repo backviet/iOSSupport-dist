@@ -1,0 +1,130 @@
+name: Publish release
+run-name: "${{ inputs.dry_run && 'Check' || 'Publish' }} ${{ inputs.product }} ${{ inputs.version }} (run ${{ inputs.run_id }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run id của workflow Build release ở repo iOSSupport
+        required: true
+        type: string
+      product:
+        description: Sản phẩm
+        required: true
+        type: choice
+        options:
+          - iossupport
+          - zgseccore
+      version:
+        description: Version dạng X.Y.Z
+        required: true
+        type: string
+      dry_run:
+        description: Chỉ kiểm, không đăng gì
+        required: true
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PRODUCT: ${{ inputs.product }}
+  VERSION: ${{ inputs.version }}
+  SOURCE_RUN_ID: ${{ inputs.run_id }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: source-read
+    permissions:
+      contents: read
+    outputs:
+      checksums_digest: ${{ steps.check.outputs.checksums_digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check source run
+        id: source
+        env:
+          SOURCE_ACTIONS_READ_TOKEN: ${{ secrets.SOURCE_ACTIONS_READ_TOKEN }}
+        run: >-
+          bash .github/scripts/publish-release.sh source-run
+          --product "${PRODUCT}" --version "${VERSION}" --run-id "${SOURCE_RUN_ID}"
+          >>"${GITHUB_OUTPUT}"
+
+      - name: Download bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.source.outputs.artifact }}
+          path: ${{ runner.temp }}/release-bundle
+          repository: backviet/iOSSupport
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.SOURCE_ACTIONS_READ_TOKEN }}
+
+      - name: Check bundle
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.source_commit }}
+        run: >-
+          bash .github/scripts/publish-release.sh check
+          --product "${PRODUCT}" --version "${VERSION}" --run-id "${SOURCE_RUN_ID}"
+          --source-commit "${SOURCE_COMMIT}" --bundle "${RUNNER_TEMP}/release-bundle"
+          >>"${GITHUB_OUTPUT}"
+
+  publish:
+    needs: verify
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check source run
+        id: source
+        env:
+          SOURCE_ACTIONS_READ_TOKEN: ${{ secrets.SOURCE_ACTIONS_READ_TOKEN }}
+        run: >-
+          bash .github/scripts/publish-release.sh source-run
+          --product "${PRODUCT}" --version "${VERSION}" --run-id "${SOURCE_RUN_ID}"
+          >>"${GITHUB_OUTPUT}"
+
+      - name: Download bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ steps.source.outputs.artifact }}
+          path: ${{ runner.temp }}/release-bundle
+          repository: backviet/iOSSupport
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.SOURCE_ACTIONS_READ_TOKEN }}
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.source_commit }}
+          CHECKSUMS_DIGEST: ${{ needs.verify.outputs.checksums_digest }}
+        run: >-
+          bash .github/scripts/publish-release.sh publish
+          --product "${PRODUCT}" --version "${VERSION}" --run-id "${SOURCE_RUN_ID}"
+          --source-commit "${SOURCE_COMMIT}" --bundle "${RUNNER_TEMP}/release-bundle"
+          --checksums-digest "${CHECKSUMS_DIGEST}"
