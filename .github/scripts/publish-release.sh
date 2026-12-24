@@ -12,6 +12,7 @@ readonly MANIFEST_NAME="release-manifest.txt"
 readonly CHECKSUMS_NAME="SHA256SUMS"
 readonly PODSPEC_NAME="ZGSecCore.podspec"
 readonly SECCORE_ZIP_NAME="ZGSecCore.xcframework.zip"
+readonly SECCORE_METADATA_NAME="ZGSecCore.json"
 readonly VERSION_REGEX='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 readonly MAX_LISTED_CHANGES=200
 readonly MAIN_PUSH_ATTEMPTS=3
@@ -23,6 +24,30 @@ readonly EXIT_USAGE=2
 readonly EXIT_PREREQUISITE=3
 readonly EXIT_INVALID_BUNDLE=4
 readonly EXIT_RELEASE_CONFLICT=5
+
+readonly SECCORE_METADATA_PROGRAM='
+import json
+import re
+import sys
+
+metadata_path, *expected_pairs = sys.argv[1:]
+expected_texts = dict(pair.split("=", 1) for pair in expected_pairs)
+try:
+    with open(metadata_path, encoding="utf-8") as metadata_file:
+        metadata = json.load(metadata_file)
+except ValueError as error:
+    sys.exit("ERROR: không phải JSON hợp lệ: %s" % error)
+expected_keys = {"schema", "core_id", *expected_texts}
+if not isinstance(metadata, dict) or set(metadata) != expected_keys:
+    sys.exit("ERROR: phải có đúng các khoá: %s" % ", ".join(sorted(expected_keys)))
+if type(metadata["schema"]) is not int or metadata["schema"] != 1:
+    sys.exit("ERROR: schema phải là 1")
+if not isinstance(metadata["core_id"], str) or not re.fullmatch("[0-9a-f]{64}", metadata["core_id"]):
+    sys.exit("ERROR: core_id phải là SHA-256 dạng hex thường")
+for key, expected_text in expected_texts.items():
+    if metadata[key] != expected_text:
+        sys.exit("ERROR: %s là %r, mong đợi %r" % (key, metadata[key], expected_text))
+'
 
 export GIT_TERMINAL_PROMPT=0
 export GIT_AUTHOR_NAME="github-actions[bot]"
@@ -215,6 +240,18 @@ stage_package() {
   done
 }
 
+verify_seccore_metadata() {
+  local zip_sha256 xcode_build
+  zip_sha256="$(sha256_of "${bundle_dir}/${SECCORE_ZIP_NAME}")" \
+    || fail "${EXIT_INVALID_BUNDLE}" "không tính được SHA-256 của ${SECCORE_ZIP_NAME}"
+  xcode_build="$(sed -n 's/^xcode_build=//p' "${bundle_dir}/${MANIFEST_NAME}")"
+  [ -n "${xcode_build}" ] || fail "${EXIT_INVALID_BUNDLE}" "${MANIFEST_NAME} thiếu xcode_build"
+  python3 -I -c "${SECCORE_METADATA_PROGRAM}" "${bundle_dir}/${SECCORE_METADATA_NAME}" \
+    "version=${version}" "sha256=${zip_sha256}" "source_commit=${source_commit}" "xcode_build=${xcode_build}" \
+    "download_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${SECCORE_ZIP_NAME}" >&2 \
+    || fail "${EXIT_INVALID_BUNDLE}" "${SECCORE_METADATA_NAME} không khớp gói"
+}
+
 podspec_zip_sha256() {
   sed -nE "s/^.*:sha256 => '([0-9a-f]{64})'.*\$/\\1/p" "${bundle_dir}/${PODSPEC_NAME}"
 }
@@ -292,18 +329,32 @@ release_ids_of_tag() {
     --jq ".[] | select(.tag_name == \"${TAG}\" and .draft == ${is_draft}) | .id"
 }
 
-require_zip_asset_matches_podspec() {
-  local asset_id="$1" failure_code="$2"
-  local downloaded_zip="${WORK_DIR}/downloaded-${SECCORE_ZIP_NAME}"
+require_asset_matches_bundle() {
+  local asset_name="$1" asset_id="$2" failure_code="$3"
+  local downloaded_asset="${WORK_DIR}/downloaded-${asset_name}"
+  local released_sha256 bundle_sha256
   gh api -H 'Accept: application/octet-stream' "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" \
-    >"${downloaded_zip}" || fail "${EXIT_FAILURE}" "không tải lại được ${SECCORE_ZIP_NAME} từ release"
-  [ "$(sha256_of "${downloaded_zip}")" = "$(podspec_zip_sha256)" ] \
-    || fail "${failure_code}" "${SECCORE_ZIP_NAME} trên release có SHA-256 khác ${PODSPEC_NAME}"
+    >"${downloaded_asset}" || fail "${EXIT_FAILURE}" "không tải lại được ${asset_name} từ release"
+  released_sha256="$(sha256_of "${downloaded_asset}")" || fail "${EXIT_FAILURE}" "không tính được SHA-256 của ${asset_name}"
+  bundle_sha256="$(sha256_of "${bundle_dir}/${asset_name}")" || fail "${EXIT_FAILURE}" "không tính được SHA-256 của ${asset_name}"
+  [ "${released_sha256}" = "${bundle_sha256}" ] \
+    || fail "${failure_code}" "${asset_name} trên release có SHA-256 khác file trong gói"
+}
+
+require_published_assets_match() {
+  local asset_name asset_id
+  for asset_name in "${RELEASE_ASSET_NAMES[@]}"; do
+    asset_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${PUBLISHED_RELEASE_ID}/assets?per_page=100" \
+      --jq ".[] | select(.name == \"${asset_name}\") | .id")" \
+      || fail "${EXIT_FAILURE}" "không đọc được file đính kèm của release ${TAG}"
+    [ -n "${asset_id}" ] || fail "${EXIT_RELEASE_CONFLICT}" "release ${TAG} đã công bố nhưng thiếu ${asset_name}"
+    require_asset_matches_bundle "${asset_name}" "${asset_id}" "${EXIT_RELEASE_CONFLICT}"
+  done
 }
 
 require_published_release_matches() {
   local tag_commit="$1"
-  local released_entries bundle_entries release_body released_source_commit asset_id
+  local released_entries bundle_entries release_body released_source_commit
   [ -n "${tag_commit}" ] || fail "${EXIT_RELEASE_CONFLICT}" "release ${TAG} đã công bố nhưng không thấy tag"
   released_entries="$(managed_entries_of "${tag_commit}")" || fail "${EXIT_FAILURE}" "không đọc được commit của tag ${TAG}"
   bundle_entries="$(managed_entries_of "${CONTENT_TREE}")" || fail "${EXIT_FAILURE}" "không đọc được nội dung gói"
@@ -314,13 +365,7 @@ require_published_release_matches() {
   released_source_commit="$(printf '%s\n' "${release_body}" | tr -d '\r' | sed -n 's/^source_commit=//p')"
   [ "${released_source_commit}" = "${source_commit}" ] \
     || fail "${EXIT_RELEASE_CONFLICT}" "release ${TAG} đã công bố từ commit nguồn '${released_source_commit}', gói này từ ${source_commit}"
-  if [ "${product}" = "zgseccore" ]; then
-    asset_id="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases/${PUBLISHED_RELEASE_ID}/assets?per_page=100" \
-      --jq ".[] | select(.name == \"${SECCORE_ZIP_NAME}\") | .id")" \
-      || fail "${EXIT_FAILURE}" "không đọc được file đính kèm của release ${TAG}"
-    [ -n "${asset_id}" ] || fail "${EXIT_RELEASE_CONFLICT}" "release ${TAG} đã công bố nhưng thiếu ${SECCORE_ZIP_NAME}"
-    require_zip_asset_matches_podspec "${asset_id}" "${EXIT_RELEASE_CONFLICT}"
-  fi
+  require_published_assets_match
 }
 
 require_newest_package_version() {
@@ -376,7 +421,10 @@ prepare_release() {
   CONTENT_DIR="${WORK_DIR}/content"
   mkdir "${CONTENT_DIR}"
   case "${product}" in
-    iossupport) stage_package ;;
+    iossupport)
+      verify_seccore_metadata
+      stage_package
+      ;;
     zgseccore) stage_podspec ;;
   esac
   log_step "so với ${GITHUB_REPOSITORY}"
@@ -407,12 +455,15 @@ push_candidate_commit() {
     || fail "${EXIT_FAILURE}" "không đẩy được nhánh ${CANDIDATE_BRANCH}"
 }
 
-upload_seccore_zip() {
-  local asset_upload_url="$1" asset_id
-  asset_id="$(gh api --method POST -H 'Content-Type: application/zip' \
-    "${asset_upload_url}?name=${SECCORE_ZIP_NAME}" --input "${bundle_dir}/${SECCORE_ZIP_NAME}" --jq '.id')" \
-    || fail "${EXIT_FAILURE}" "không tải được ${SECCORE_ZIP_NAME} lên release nháp"
-  require_zip_asset_matches_podspec "${asset_id}" "${EXIT_FAILURE}"
+upload_release_assets() {
+  local asset_upload_url="$1" asset_name asset_id
+  for asset_name in "${RELEASE_ASSET_NAMES[@]}"; do
+    # gh sanitizes application/json responses, so a JSON asset stored under that type may not download byte for byte.
+    asset_id="$(gh api --method POST -H 'Content-Type: application/octet-stream' \
+      "${asset_upload_url}?name=${asset_name}" --input "${bundle_dir}/${asset_name}" --jq '.id')" \
+      || fail "${EXIT_FAILURE}" "không tải được ${asset_name} lên release nháp"
+    require_asset_matches_bundle "${asset_name}" "${asset_id}" "${EXIT_FAILURE}"
+  done
 }
 
 require_tag_on_release_commit() {
@@ -442,16 +493,16 @@ publish_new_release() {
   } >"${notes_file}"
   draft_fields="$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
     -f tag_name="${TAG}" -f target_commitish="${RELEASE_COMMIT}" -f name="${RELEASE_TITLE}" \
-    -F body="@${notes_file}" -F draft=true --jq '[.id, .upload_url] | @tsv')" \
+    -F body="@${notes_file}" -F draft=true -f make_latest="${MAKE_LATEST}" --jq '[.id, .upload_url] | @tsv')" \
     || fail "${EXIT_FAILURE}" "không tạo được release nháp ${TAG}"
   IFS=$'\t' read -r draft_id upload_url <<<"${draft_fields}"
-  if [ "${product}" = "zgseccore" ]; then
-    upload_seccore_zip "${upload_url%%\{*}"
-  fi
+  upload_release_assets "${upload_url%%\{*}"
   # Publishing onto an existing tag would silently ignore target_commitish.
   fetch_remote
   [ -z "$(fetched_tag_commit)" ] || fail "${EXIT_RELEASE_CONFLICT}" "tag ${TAG} vừa xuất hiện trước khi công bố"
-  release_url="$(gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" -F draft=false --jq '.html_url')" \
+  # GitHub defaults make_latest to true when a draft is published, whatever the draft was created with.
+  release_url="$(gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${draft_id}" \
+    -F draft=false -f make_latest="${MAKE_LATEST}" --jq '.html_url')" \
     || fail "${EXIT_FAILURE}" "không công bố được release ${TAG}; chạy lại workflow với cùng input"
   require_tag_on_release_commit
   report_line "- **Release**: ${release_url}"
@@ -545,18 +596,23 @@ case "${product}" in
     SOURCE_TAG="v${version}"
     RELEASE_TITLE="Release ${version}"
     MANAGED_ENTRIES=(Package.swift Frameworks Sources LICENSE CHANGELOG.md)
-    BUNDLE_CONTENT_NAMES=("iOSSupport-${version}.tar.gz" "${MANIFEST_NAME}")
+    RELEASE_ASSET_NAMES=("${SECCORE_ZIP_NAME}" "${SECCORE_METADATA_NAME}")
+    BUNDLE_CONTENT_NAMES=("iOSSupport-${version}.tar.gz" "${RELEASE_ASSET_NAMES[@]}" "${MANIFEST_NAME}")
+    MAKE_LATEST="true"
     ;;
   zgseccore)
     TAG_PREFIX="zgseccore-"
     SOURCE_TAG="zgseccore-${version}"
     RELEASE_TITLE="Release ZGSecCore ${version}"
     MANAGED_ENTRIES=("${PODSPEC_NAME}")
-    BUNDLE_CONTENT_NAMES=("${PODSPEC_NAME}" "${SECCORE_ZIP_NAME}" "${MANIFEST_NAME}")
+    RELEASE_ASSET_NAMES=("${SECCORE_ZIP_NAME}")
+    BUNDLE_CONTENT_NAMES=("${PODSPEC_NAME}" "${RELEASE_ASSET_NAMES[@]}" "${MANIFEST_NAME}")
+    # releases/latest/download/ must keep resolving to the iOSSupport release.
+    MAKE_LATEST="false"
     ;;
   *) fail_usage "product phải là iossupport hoặc zgseccore" ;;
 esac
-readonly TAG_PREFIX SOURCE_TAG RELEASE_TITLE MANAGED_ENTRIES BUNDLE_CONTENT_NAMES
+readonly TAG_PREFIX SOURCE_TAG RELEASE_TITLE MANAGED_ENTRIES RELEASE_ASSET_NAMES BUNDLE_CONTENT_NAMES MAKE_LATEST
 readonly TAG="${TAG_PREFIX}${version}"
 readonly CANDIDATE_BRANCH="release-candidate/${TAG}"
 
@@ -566,13 +622,13 @@ case "${subcommand}" in
     verify_source_run
     ;;
   check)
-    require_tools gh git tar sha256sum awk
+    require_tools gh git tar sha256sum awk python3
     require_release_context
     prepare_release
     printf 'checksums_digest=%s\n' "${CHECKSUMS_DIGEST}"
     ;;
   publish)
-    require_tools gh git tar sha256sum awk
+    require_tools gh git tar sha256sum awk python3
     require_release_context
     [[ "${expected_checksums_digest}" =~ ^[0-9a-f]{64}$ ]] || fail_usage "publish cần --checksums-digest của job verify"
     prepare_release
